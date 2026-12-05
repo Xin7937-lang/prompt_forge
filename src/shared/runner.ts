@@ -323,12 +323,12 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         );
         const candidate = prefixSplit.prefix ? `${prefixSplit.prefix} ${finalResult.trim()}` : finalResult.trim();
         run.output = candidate;
-        const validation = validateFinalOutput(tier, candidate);
+        const validation = validateFinalOutput(tier, candidate, currentBody);
         if (!validation.valid) {
           const repairStage: PipelineStagePlan = {
             id: 'format-repair',
             kind: 'final',
-            label: { zh: '修复输出格式', en: 'Repair output format' }
+            label: { zh: '修复输出', en: 'Repair output' }
           };
           run.stages.push({ id: repairStage.id, label: repairStage.label.en, status: 'pending' });
           markStage(run, repairStage.id, 'running');
@@ -347,7 +347,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
           const repairedCandidate = prefixSplit.prefix
             ? `${prefixSplit.prefix} ${repaired.trim()}`
             : repaired.trim();
-          const repairedValidation = validateFinalOutput(tier, repairedCandidate);
+          const repairedValidation = validateFinalOutput(tier, repairedCandidate, currentBody);
           if (!repairedValidation.valid) {
             throw new ApiError(
               'protocol',

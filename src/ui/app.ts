@@ -647,8 +647,8 @@ export function createApp(root: HTMLElement, surface: Surface): void {
           : 'Generate final result'
         : stage.id === 'format-repair'
           ? uiLanguage() === 'zh'
-            ? '修复输出格式'
-            : 'Repair output format'
+            ? '修复输出'
+            : 'Repair output'
           : stage.label;
       chip.append(dot, label);
       stageList.append(chip);
