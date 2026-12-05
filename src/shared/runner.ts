@@ -209,6 +209,15 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     await onUpdate(structuredClone(run));
   };
 
+  let throttleTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleUpdate = (): void => {
+    if (throttleTimer) return;
+    throttleTimer = setTimeout(() => {
+      throttleTimer = undefined;
+      void update();
+    }, 100);
+  };
+
   const callStage = async (
     stage: PipelineStagePlan,
     messages: Parameters<typeof createChatCompletion>[1],
@@ -296,7 +305,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
           (delta) => {
             partial += delta;
             run.output = partial;
-            void update();
+            scheduleUpdate();
           }
         );
         const candidate = prefixSplit.prefix ? `${prefixSplit.prefix} ${finalResult.trim()}` : finalResult.trim();
@@ -319,7 +328,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
             (delta) => {
               partial += delta;
               run.output = partial;
-              void update();
+              scheduleUpdate();
             }
           );
           const repairedCandidate = prefixSplit.prefix
@@ -432,6 +441,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     throw error;
   } finally {
     clearTimeout(timeoutId);
+    if (throttleTimer) clearTimeout(throttleTimer);
     request.signal.removeEventListener('abort', forwardAbort);
   }
 }
