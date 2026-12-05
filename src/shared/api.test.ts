@@ -1,0 +1,129 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  completionUrl,
+  createChatCompletion,
+  normalizeBaseUrl,
+  parseJsonObject,
+  redactSensitive,
+  testConnection,
+  validateBaseUrl
+} from './api';
+
+describe('API configuration helpers', () => {
+  it('normalizes a base URL without changing its path', () => {
+    expect(normalizeBaseUrl(' https://api.example.com/v1/// ')).toBe('https://api.example.com/v1');
+    expect(completionUrl('https://api.example.com/v1/')).toBe(
+      'https://api.example.com/v1/chat/completions'
+    );
+  });
+
+  it('accepts HTTPS and local HTTP but rejects remote HTTP', () => {
+    expect(validateBaseUrl('https://api.example.com/v1').valid).toBe(true);
+    expect(validateBaseUrl('http://localhost:11434/v1').valid).toBe(true);
+    expect(validateBaseUrl('http://api.example.com/v1').valid).toBe(false);
+  });
+
+  it('parses plain and fenced JSON objects', () => {
+    expect(parseJsonObject('{"includeIds":["one"]}')).toEqual({ includeIds: ['one'] });
+    expect(parseJsonObject('```json\n{"scene":"software"}\n```')).toEqual({ scene: 'software' });
+  });
+
+  it('redacts bearer credentials and key-like values', () => {
+    const safe = redactSensitive('Bearer sk-secret and api_key="sk-secret"', 'sk-secret');
+    expect(safe).not.toContain('sk-secret');
+    expect(safe).toContain('[redacted]');
+  });
+
+  it('consumes CRLF-delimited streaming responses', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          'data: {"choices":[{"delta":{"content":"Hello"}}]}\r\n\r\n' +
+            'data: {"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}]}\r\n\r\n' +
+            'data: [DONE]\r\n\r\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        )
+      )
+    );
+    const deltas: string[] = [];
+    const result = await createChatCompletion(
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'demo' },
+      [{ role: 'user', content: 'Hello' }],
+      {
+        stream: true,
+        temperature: 0,
+        maxOutputTokens: 32,
+        timeoutMs: 1_000,
+        onDelta: (delta) => deltas.push(delta)
+      }
+    );
+    expect(result.content).toBe('Hello world');
+    expect(deltas).toEqual(['Hello', ' world']);
+    vi.unstubAllGlobals();
+  });
+
+  it('omits temperature from the connection test request', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await testConnection(
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'temperature-locked' },
+      1_000
+    );
+
+    const request = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+    const body = JSON.parse(String(request?.body));
+    expect(body).not.toHaveProperty('temperature');
+    vi.unstubAllGlobals();
+  });
+
+  it('retries without temperature when a model rejects that parameter', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "Unsupported value: 'temperature' does not support 0.0 with this model. Only the default (1) value is supported.",
+              param: 'temperature',
+              code: 'unsupported_value'
+            }
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await createChatCompletion(
+      { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key', model: 'temperature-locked' },
+      [{ role: 'user', content: 'Hello' }],
+      {
+        stream: false,
+        temperature: 0,
+        maxOutputTokens: 32,
+        timeoutMs: 1_000
+      }
+    );
+
+    expect(result.content).toBe('OK');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
+    const fallbackBody = JSON.parse(String((fetchMock.mock.calls[1]?.[1] as RequestInit).body));
+    expect(firstBody).toHaveProperty('temperature', 0);
+    expect(fallbackBody).not.toHaveProperty('temperature');
+    vi.unstubAllGlobals();
+  });
+});

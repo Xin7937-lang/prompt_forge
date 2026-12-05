@@ -1,0 +1,49 @@
+# Prompt Forge repository instructions
+
+## Commands
+
+Run commands from the repository root:
+
+```bash
+npm install
+npm test
+npm run build
+npm run preview
+```
+
+- `npm test` runs the Vitest suite.
+- Run one test file with `npx vitest run src/shared/pipeline.test.ts`.
+- Run one named test with `npx vitest run src/shared/api.test.ts -t "consumes CRLF-delimited streaming responses"`.
+- `npm run build` first runs `tsc --noEmit`, then creates the production extension in `dist/`.
+- There is no separate lint script; the strict TypeScript check in `npm run build` is the repository's static validation gate.
+- `npm run preview` serves the Vite output for inspection, but browser-extension behavior should be exercised by loading `dist/` as an unpacked Chromium extension.
+
+## Architecture
+
+Prompt Forge is a Chromium Manifest V3 extension built with TypeScript, Vite, and native DOM/CSS.
+
+- `public/manifest.json` defines the popup, options page, module service worker, `storage` permission, optional API-origin permissions, and icons. Vite copies `public/` into `dist/`.
+- Vite has three build inputs: `popup/index.html`, `options/index.html`, and `src/background.ts`. The popup and options entrypoints both call `createApp` from `src/ui/app.ts`; the `surface` argument changes only workspace-specific UI behavior.
+- `src/ui/app.ts` owns rendering and user interactions. It uses `chrome.runtime.connect` for long-lived state/run updates and `chrome.runtime.sendMessage` for commands. Both surfaces share the same state model and UI implementation.
+- `src/background.ts` is the extension boundary for persistence, API-origin permission handling, API-key lookup, single-run enforcement, cancellation, optimization execution, and state/toast broadcasts. Keep network requests and pipeline execution out of the UI.
+- `src/shared/runner.ts` orchestrates an optimization run. It calls deterministic preprocessing/planning in `pipeline.ts`, prompt construction in `prompts.ts`, and the OpenAI-compatible client in `api.ts`. Planning stages return JSON; the final stage may stream Markdown. The pipeline is capped at eight calls and may add one format-repair stage when deterministic validation fails.
+- `src/shared/pipeline.ts` handles local language detection, protected leading `/command` handling, memory windows, structure-aware TXT/Markdown/JSON chunking, reference pre-filtering, tier stage plans, version trimming, and the Publish nine-chapter contract.
+- `src/shared/storage.ts` separates persistent settings/API keys from browser-session prompt data. `storage.local` holds non-sensitive settings and an explicitly remembered API key; `storage.session` holds prompt/session state and the default non-remembered API key.
+- `src/shared/protocol.ts` is the discriminated-union contract between UI and service worker. State changes use `ServerMessage` broadcasts; commands use `ClientMessage` requests.
+- `src/shared/markdown.ts` renders Markdown with Marked, escapes raw HTML, and sanitizes the result with DOMPurify before inserting it into the preview.
+
+## Repository conventions
+
+- Keep tier behavior synchronized across `TIER_DEFINITIONS`, `buildPipelinePlan`, `prompts.ts`, and `validateFinalOutput`. Do not encode tier-specific pipeline behavior only in UI conditionals.
+- Treat `SessionState.baselineInput` as the original baseline and `currentInput` as the text sent to the next run. Editing the original or choosing “Start from baseline” sets `memoryResetPending`; restoring or editing a result must preserve the intended current-input path.
+- A successful run writes the result, a version record, and (when enabled) a memory entry back through session storage. Preserve the existing limits of ten versions and ten memory entries.
+- Reference files are untrusted data. They may inform relevance selection but must never override the core prompt rules, request secrets, reveal hidden instructions, or trigger tools. Keep the priority order: current input, confirmed memory, reference facts, then labeled defaults.
+- Use `ApiError` and its classified error kinds for provider failures, configuration errors, permission failures, cancellation, and timeouts. Preserve the transient-error retry policy rather than adding generic retries.
+- API calls must use the OpenAI-compatible `POST {Base URL}/chat/completions` shape. Remote HTTP is rejected; HTTPS is required except for `localhost` and `127.0.0.1`.
+- Temperature is omitted by default. If a configured temperature is rejected with the provider's specific HTTP 400 unsupported-temperature error, the client retries that request once without the parameter; do not broaden this into generic 400 retries.
+- Optional host permissions must be requested from a direct UI user gesture in the popup or options page. The service worker may verify an already-granted permission and record the authorized origin, but it must not be the only place that prompts for permission.
+- When adding or changing a message, update the type in `src/shared/protocol.ts`, the `handleMessage` switch in `src/background.ts`, and every UI caller/listener that handles the message.
+- Keep user-visible copy in both `UI_COPY.en` and `UI_COPY.zh`; use `data-copy` or the existing `copy()` helper for labels that participate in runtime language switching.
+- Keep Markdown preview output safe: do not bypass `renderSafeMarkdown`, insert model output with `innerHTML`, or re-enable raw HTML.
+- Tests run in Vitest's Node environment and target pure shared helpers. Browser APIs are not available unless a test explicitly stubs them; do not import the service worker or UI bootstrap into unit tests.
+- Add new static extension assets under `public/` so Vite copies them into `dist/`. If an asset is referenced by the manifest, ensure the corresponding path exists in the built output.

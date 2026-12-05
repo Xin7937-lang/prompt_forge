@@ -1,0 +1,115 @@
+import { describe, expect, it } from 'vitest';
+import { TIER_DEFINITIONS } from './constants';
+import {
+  buildPipelinePlan,
+  chunkReferenceFile,
+  detectLanguage,
+  memoryWindows,
+  prefilterReferenceChunks,
+  splitLeadingCommand,
+  trimVersions,
+  validateFinalOutput
+} from './pipeline';
+import type { ReferenceFile, VersionRecord } from './types';
+
+const reference = (name: string, content: string): ReferenceFile => ({
+  id: name,
+  name,
+  content,
+  size: content.length,
+  type: name.endsWith('.json') ? 'application/json' : 'text/plain',
+  addedAt: 1
+});
+
+describe('prompt pipeline helpers', () => {
+  it('detects the dominant input language locally', () => {
+    expect(detectLanguage('请把这个需求整理成可执行的提示词').language).toBe('zh');
+    expect(detectLanguage('Turn this request into a testable prompt').language).toBe('en');
+  });
+
+  it('protects a leading slash command while exposing the body', () => {
+    expect(splitLeadingCommand('/plan\nBuild a release checklist', true)).toEqual({
+      prefix: '/plan',
+      body: 'Build a release checklist'
+    });
+    expect(splitLeadingCommand('/plan only', false)).toEqual({
+      prefix: '',
+      body: '/plan only'
+    });
+  });
+
+  it('keeps structure metadata when chunking Markdown and JSON', () => {
+    const markdownChunks = chunkReferenceFile(
+      reference('architecture.md', '# Architecture\n\n## Data Model\n\nUse a local store.')
+    );
+    expect(markdownChunks).toHaveLength(3);
+    expect(markdownChunks.some((chunk) => chunk.headingPath.join('/') === 'Architecture/Data Model')).toBe(true);
+
+    const jsonChunks = chunkReferenceFile(
+      reference('settings.json', '{"endpoint":{"protocol":"https"},"model":"demo"}')
+    );
+    expect(jsonChunks.map((chunk) => chunk.headingPath[0])).toEqual(['endpoint', 'model']);
+  });
+
+  it('prefers reference chunks whose metadata and content match the request', () => {
+    const chunks = chunkReferenceFile(
+      reference('notes.md', '# Browser extension\n\nManifest V3 service worker permissions.')
+    ).concat(
+      chunkReferenceFile(reference('unrelated.md', '# Recipes\n\nA list of weekend meals.'))
+    );
+    const selected = prefilterReferenceChunks(chunks, 'Manifest V3 service worker permissions', 1);
+    expect(selected).toHaveLength(1);
+    expect(selected[0].fileName).toBe('notes.md');
+    expect(selected[0].score).toBeGreaterThan(0);
+  });
+
+  it('maps each tier to its intended full-pipeline stages', () => {
+    expect(buildPipelinePlan('basic', false, false).stages.map((stage) => stage.id)).toEqual(['final']);
+    expect(buildPipelinePlan('standard', true, true).stages.map((stage) => stage.id)).toEqual([
+      'memory-windows',
+      'reference-relevance',
+      'final'
+    ]);
+    expect(buildPipelinePlan('publish', true, true).stages.map((stage) => stage.id)).toContain('topic-plan');
+  });
+
+  it('selects recent memory in the tier-specific windows', () => {
+    const memory = Array.from({ length: 10 }, (_, index) => ({
+      id: String(index + 1),
+      tier: 'basic' as const,
+      input: `input-${index + 1}`,
+      output: `output-${index + 1}`,
+      createdAt: index + 1
+    }));
+    expect(memoryWindows(memory, 'standard').map((window) => window.map((entry) => entry.id))).toEqual([
+      ['10', '9'],
+      ['8', '7', '6'],
+      ['5', '4', '3', '2', '1']
+    ]);
+  });
+
+  it('requires nine chapters and a self-review for Publish', () => {
+    const valid = Array.from({ length: 9 }, (_, index) => `${'一二三四五六七八九'[index]}、Chapter ${index + 1}`).join('\n') +
+      '\n\n【方案自评】\n一、一致性核对：通过。';
+    expect(validateFinalOutput('publish', valid).valid).toBe(true);
+    expect(validateFinalOutput('publish', '1. Goal\n2. Scope').valid).toBe(false);
+    expect(validateFinalOutput('basic', 'A clear prompt').valid).toBe(true);
+  });
+
+  it('limits history without changing tier definitions', () => {
+    const versions: VersionRecord[] = Array.from({ length: 12 }, (_, index) => ({
+      id: String(index),
+      baseline: 'baseline',
+      input: `input-${index}`,
+      result: `result-${index}`,
+      tier: 'basic',
+      createdAt: index
+    }));
+    const trimmed = trimVersions(versions, 10);
+    expect(trimmed).toHaveLength(10);
+    expect(trimmed[0].id).toBe('11');
+    expect(TIER_DEFINITIONS.publish.defaultOutputTokens).toBeGreaterThan(
+      TIER_DEFINITIONS.basic.defaultOutputTokens
+    );
+  });
+});

@@ -1,0 +1,397 @@
+import {
+  CALL_CAP,
+  MAX_MEMORY_ENTRIES,
+  MAX_REFERENCE_CHUNK_CHARS,
+  MAX_REFERENCE_CHUNKS,
+  MAX_VERSIONS,
+  TIER_DEFINITIONS
+} from './constants';
+import type {
+  MemoryEntry,
+  ReferenceChunk,
+  ReferenceFile,
+  RunState,
+  StageState,
+  TierId,
+  VersionRecord
+} from './types';
+
+export type PipelineStageKind = 'json' | 'final';
+
+export interface PipelineStagePlan {
+  id: string;
+  kind: PipelineStageKind;
+  label: { zh: string; en: string };
+  requiresMemory?: boolean;
+  requiresReferences?: boolean;
+}
+
+export interface PipelinePlan {
+  tier: TierId;
+  stages: PipelineStagePlan[];
+  callCap: number;
+}
+
+export interface LanguageDetection {
+  language: 'zh' | 'en';
+  confidence: 'low' | 'medium' | 'high';
+}
+
+export interface PrefixSplit {
+  prefix: string;
+  body: string;
+}
+
+export interface ValidationResult {
+  valid: boolean;
+  issues: string[];
+}
+
+const STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'that',
+  'this',
+  'from',
+  'into',
+  '要',
+  '请',
+  '将',
+  '并',
+  '的',
+  '是',
+  '在',
+  '以及',
+  '一个',
+  '进行'
+]);
+
+function normalizeText(value: string): string {
+  return value.replace(/\r\n?/g, '\n').trim();
+}
+
+function wordsForSearch(value: string): string[] {
+  const lower = value.toLocaleLowerCase();
+  const latin = lower.match(/[a-z0-9][a-z0-9_-]{1,}/g) ?? [];
+  const cjk = lower.match(/[\u3400-\u9fff]{2,}/g) ?? [];
+  return [...latin, ...cjk]
+    .map((word) => word.trim())
+    .filter((word) => word.length > 1 && !STOP_WORDS.has(word))
+    .slice(0, 32);
+}
+
+function headingPathForLine(headings: string[], line: string): string[] {
+  const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+  if (!match) return headings;
+  const depth = match[1].length;
+  return [...headings.slice(0, depth - 1), match[2]];
+}
+
+function splitOversizedBlock(block: string): string[] {
+  const normalized = normalizeText(block);
+  if (normalized.length <= MAX_REFERENCE_CHUNK_CHARS) return [normalized];
+
+  const paragraphs = normalized.split(/\n{2,}/);
+  const chunks: string[] = [];
+  let current = '';
+  for (const paragraph of paragraphs) {
+    if (!current) {
+      current = paragraph;
+      continue;
+    }
+    if ((current + '\n\n' + paragraph).length <= MAX_REFERENCE_CHUNK_CHARS) {
+      current += `\n\n${paragraph}`;
+    } else {
+      chunks.push(current);
+      current = paragraph;
+    }
+  }
+  if (current) chunks.push(current);
+
+  return chunks.flatMap((chunk) => {
+    if (chunk.length <= MAX_REFERENCE_CHUNK_CHARS) return [chunk];
+    const slices: string[] = [];
+    for (let start = 0; start < chunk.length; start += MAX_REFERENCE_CHUNK_CHARS) {
+      slices.push(chunk.slice(start, start + MAX_REFERENCE_CHUNK_CHARS));
+    }
+    return slices;
+  });
+}
+
+function chunkMarkdownOrText(file: ReferenceFile): ReferenceChunk[] {
+  const lines = normalizeText(file.content).split('\n');
+  const blocks: Array<{ headingPath: string[]; content: string }> = [];
+  let headings: string[] = [];
+  let current: string[] = [];
+
+  const flush = () => {
+    const content = normalizeText(current.join('\n'));
+    if (!content) return;
+    for (const piece of splitOversizedBlock(content)) {
+      blocks.push({ headingPath: headings, content: piece });
+    }
+    current = [];
+  };
+
+  for (const line of lines) {
+    if (/^#{1,6}\s+/.test(line)) {
+      flush();
+      headings = headingPathForLine(headings, line);
+      current.push(line);
+      continue;
+    }
+    if (!line.trim() && current.length) {
+      flush();
+      continue;
+    }
+    current.push(line);
+  }
+  flush();
+
+  if (!blocks.length && file.content.trim()) {
+    return splitOversizedBlock(file.content).map((content, index) => ({
+      id: `${file.id}-${index}`,
+      fileId: file.id,
+      fileName: file.name,
+      headingPath: [],
+      content,
+      score: 0
+    }));
+  }
+
+  return blocks.map((block, index) => ({
+    id: `${file.id}-${index}`,
+    fileId: file.id,
+    fileName: file.name,
+    headingPath: block.headingPath,
+    content: block.content,
+    score: 0
+  }));
+}
+
+function chunkJson(file: ReferenceFile): ReferenceChunk[] {
+  try {
+    const parsed: unknown = JSON.parse(file.content);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return splitOversizedBlock(JSON.stringify(parsed, null, 2)).map((content, index) => ({
+        id: `${file.id}-${index}`,
+        fileId: file.id,
+        fileName: file.name,
+        headingPath: [],
+        content,
+        score: 0
+      }));
+    }
+
+    const entries = Object.entries(parsed as Record<string, unknown>);
+    return entries.flatMap(([key, value], index) =>
+      splitOversizedBlock(JSON.stringify({ [key]: value }, null, 2)).map((content, pieceIndex) => ({
+        id: `${file.id}-${index}-${pieceIndex}`,
+        fileId: file.id,
+        fileName: file.name,
+        headingPath: [key],
+        content,
+        score: 0
+      }))
+    );
+  } catch {
+    return chunkMarkdownOrText(file);
+  }
+}
+
+export function chunkReferenceFile(file: ReferenceFile): ReferenceChunk[] {
+  const isJson = file.name.toLocaleLowerCase().endsWith('.json') || file.type === 'application/json';
+  return (isJson ? chunkJson(file) : chunkMarkdownOrText(file)).slice(0, MAX_REFERENCE_CHUNKS);
+}
+
+export function prefilterReferenceChunks(
+  chunks: ReferenceChunk[],
+  query: string,
+  limit = 24
+): ReferenceChunk[] {
+  const terms = wordsForSearch(query);
+  return chunks
+    .map((chunk) => {
+      const searchable = `${chunk.fileName} ${chunk.headingPath.join(' ')} ${chunk.content}`.toLocaleLowerCase();
+      const filenameAndHeadings = `${chunk.fileName} ${chunk.headingPath.join(' ')}`.toLocaleLowerCase();
+      const score = terms.reduce((total, term) => {
+        const contentHits = searchable.split(term).length - 1;
+        const metadataHits = filenameAndHeadings.split(term).length - 1;
+        return total + contentHits + metadataHits * 4;
+      }, 0);
+      return { ...chunk, score };
+    })
+    .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id))
+    .slice(0, limit);
+}
+
+export function detectLanguage(text: string): LanguageDetection {
+  const chineseCount = (text.match(/[\u3400-\u9fff]/g) ?? []).length;
+  const latinCount = (text.match(/[A-Za-z]/g) ?? []).length;
+  if (!chineseCount && !latinCount) return { language: 'en', confidence: 'low' };
+  if (chineseCount > latinCount * 0.2) {
+    return {
+      language: 'zh',
+      confidence: chineseCount > latinCount ? 'high' : 'medium'
+    };
+  }
+  return {
+    language: 'en',
+    confidence: latinCount > chineseCount * 3 ? 'high' : 'medium'
+  };
+}
+
+export function splitLeadingCommand(input: string, preserve: boolean): PrefixSplit {
+  if (!preserve) return { prefix: '', body: input };
+  const match = /^(\s*\/[^\s/]+)(\s+|$)/u.exec(input);
+  if (!match || !input.slice(match[0].length).trim()) {
+    return { prefix: '', body: input };
+  }
+  return {
+    prefix: match[1],
+    body: input.slice(match[0].length)
+  };
+}
+
+export function memoryWindows(memory: MemoryEntry[], tier: TierId): MemoryEntry[][] {
+  const newestFirst = [...memory].sort((left, right) => right.createdAt - left.createdAt);
+  const ranges =
+    tier === 'lite'
+      ? [[1, 1]]
+      : tier === 'standard'
+        ? [
+            [1, 2],
+            [3, 5],
+            [6, 10]
+          ]
+        : [
+            [1, 1],
+            [2, 3]
+          ];
+
+  return ranges.map(([start, end]) => newestFirst.slice(start - 1, end));
+}
+
+function stage(
+  id: string,
+  kind: PipelineStageKind,
+  zh: string,
+  en: string,
+  options: Pick<PipelineStagePlan, 'requiresMemory' | 'requiresReferences'> = {}
+): PipelineStagePlan {
+  return { id, kind, label: { zh, en }, ...options };
+}
+
+export function buildPipelinePlan(
+  tier: TierId,
+  hasMemory: boolean,
+  hasReferences: boolean,
+  callCap = CALL_CAP
+): PipelinePlan {
+  const allStages: PipelineStagePlan[] = [
+    ...(tier === 'lite'
+      ? [stage('memory-relevance', 'json', '判定最近一轮记忆', 'Check the latest memory round', { requiresMemory: true })]
+      : []),
+    ...(tier === 'standard'
+      ? [
+          stage('memory-windows', 'json', '按时间窗筛选记忆', 'Filter memory windows', { requiresMemory: true }),
+          stage(
+            'reference-relevance',
+            'json',
+            '筛选参考资料',
+            'Filter reference materials',
+            { requiresReferences: true }
+          )
+        ]
+      : []),
+    ...(tier === 'advanced' || tier === 'publish'
+      ? [
+          stage('scene-intent', 'json', '分析任务与场景', 'Analyze task and scene'),
+          stage('memory-windows', 'json', '按时间窗筛选记忆', 'Filter memory windows', { requiresMemory: true }),
+          stage(
+            'reference-relevance',
+            'json',
+            '筛选参考资料',
+            'Filter reference materials',
+            { requiresReferences: true }
+          )
+        ]
+      : []),
+    ...(tier === 'advanced'
+      ? [stage('task-analysis', 'json', '整理任务约束', 'Structure task constraints')]
+      : []),
+    ...(tier === 'publish'
+      ? [stage('topic-plan', 'json', '规划规格主题', 'Plan specification topics')]
+      : []),
+    stage('final', 'final', '生成最终结果', 'Generate final result')
+  ];
+
+  const available = allStages.filter((item) => {
+    if (item.requiresMemory && !hasMemory) return false;
+    if (item.requiresReferences && !hasReferences) return false;
+    return true;
+  });
+  const reservedFinal = available.filter((item) => item.id === 'final');
+  const optional = available.filter((item) => item.id !== 'final');
+  return {
+    tier,
+    stages: [...optional.slice(0, Math.max(0, callCap - reservedFinal.length)), ...reservedFinal],
+    callCap
+  };
+}
+
+export function createStageStates(plan: PipelinePlan): StageState[] {
+  return plan.stages.map((item) => ({
+    id: item.id,
+    label: item.label.en,
+    status: 'pending'
+  }));
+}
+
+export function trimVersions(versions: VersionRecord[], max = MAX_VERSIONS): VersionRecord[] {
+  return [...versions].sort((left, right) => right.createdAt - left.createdAt).slice(0, max);
+}
+
+export function trimMemory(memory: MemoryEntry[], max = MAX_MEMORY_ENTRIES): MemoryEntry[] {
+  return [...memory].sort((left, right) => left.createdAt - right.createdAt).slice(-max);
+}
+
+export function validateFinalOutput(tier: TierId, output: string): ValidationResult {
+  const issues: string[] = [];
+  if (!output.trim()) issues.push('The model returned an empty result.');
+  if (tier === 'publish') {
+    const chapterMatches = output.match(
+      /^(?:\s*)(?:[一二三四五六七八九][、.)]|[1-9][.)])\s*.+$/gmu
+    );
+    const chapterCount = new Set(
+      (chapterMatches ?? []).map((line) => line.replace(/^\s*/, '').split(/[、.)]/, 1)[0])
+    ).size;
+    if (chapterCount < 9) issues.push('Publish output is missing one or more of the nine chapters.');
+    if (!/(方案自评|自评判定|self-review|solution review)/iu.test(output)) {
+      issues.push('Publish output is missing the solution self-review block.');
+    }
+  }
+  return { valid: issues.length === 0, issues };
+}
+
+export function createRunState(
+  id: string,
+  tier: TierId,
+  plan: PipelinePlan,
+  detectedLanguage: 'zh' | 'en'
+): RunState {
+  const now = Date.now();
+  return {
+    id,
+    status: 'running',
+    tier,
+    stages: createStageStates(plan),
+    startedAt: now,
+    updatedAt: now,
+    callCount: 0,
+    callCap: plan.callCap,
+    detectedLanguage
+  };
+}
