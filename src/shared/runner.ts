@@ -17,6 +17,8 @@ import {
   buildFinalUserMessage,
   buildJsonStageMessages,
   buildRepairMessages,
+  buildReviseMessages,
+  type ReviewIssue,
   type PromptContext
 } from './prompts';
 import type {
@@ -322,6 +324,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
           }
         );
         const candidate = prefixSplit.prefix ? `${prefixSplit.prefix} ${finalResult.trim()}` : finalResult.trim();
+        let accepted = candidate;
         run.output = candidate;
         const validation = validateFinalOutput(tier, candidate, currentBody);
         if (!validation.valid) {
@@ -355,8 +358,71 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
               { retryable: false }
             );
           }
-          run.output = repairedCandidate;
+          accepted = repairedCandidate;
+          run.output = accepted;
           markStage(run, repairStage.id, 'done');
+        }
+        if (tier === 'publish') {
+          const reviewStage: PipelineStagePlan = {
+            id: 'self-review',
+            kind: 'json',
+            label: { zh: '评审终稿', en: 'Review final output' }
+          };
+          run.stages.push({ id: reviewStage.id, label: reviewStage.label.en, status: 'pending' });
+          markStage(run, reviewStage.id, 'running');
+          await update();
+          const reviewPayload = JSON.stringify({
+            output: accepted,
+            deterministicReport: validateFinalOutput(tier, accepted, currentBody).issues
+          });
+          const reviewText = await callStage(
+            reviewStage,
+            buildJsonStageMessages(reviewStage.id, context, reviewPayload),
+            false
+          );
+          const review = parseJsonObject(reviewText);
+          const issues: ReviewIssue[] = (Array.isArray(review.issues) ? review.issues : []).filter(
+            (issue): issue is ReviewIssue => Boolean(issue) && typeof issue === 'object'
+          );
+          markStage(run, reviewStage.id, 'done');
+          await update();
+
+          if (issues.length) {
+            const reviseStage: PipelineStagePlan = {
+              id: 'revise',
+              kind: 'final',
+              label: { zh: '修订终稿', en: 'Revise output' }
+            };
+            run.stages.push({ id: reviseStage.id, label: reviseStage.label.en, status: 'pending' });
+            markStage(run, reviseStage.id, 'running');
+            await update();
+            let revisePartial = '';
+            const revised = await callStage(
+              reviseStage,
+              buildReviseMessages(context, accepted, issues),
+              settings.stream,
+              (delta) => {
+                revisePartial += delta;
+                run.output = revisePartial;
+                scheduleUpdate();
+              }
+            );
+            const revisedCandidate = prefixSplit.prefix
+              ? `${prefixSplit.prefix} ${revised.trim()}`
+              : revised.trim();
+            const revisedValidation = validateFinalOutput(tier, revisedCandidate, currentBody);
+            if (!revisedValidation.valid) {
+              throw new ApiError(
+                'protocol',
+                `The revised output did not satisfy the ${tier} contract: ${revisedValidation.issues.join(' ')}`,
+                { retryable: false }
+              );
+            }
+            accepted = revisedCandidate;
+            run.output = accepted;
+            markStage(run, reviseStage.id, 'done');
+            await update();
+          }
         }
         markStage(run, stage.id, 'done');
         await update();

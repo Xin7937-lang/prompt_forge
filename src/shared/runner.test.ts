@@ -82,6 +82,14 @@ function stubChromeStorage(): void {
   vi.stubGlobal('chrome', { storage: { local: area(localMap), session: area(sessionMap) } });
 }
 
+function publishText(marker: string): string {
+  const chapters = Array.from(
+    { length: 9 },
+    (_, index) => `${'一二三四五六七八九'[index]}、章节 ${index + 1}（${marker}）`
+  ).join('\n');
+  return `${chapters}\n\n【方案自评】\n一致性核对：通过。`;
+}
+
 function makeSession(input: string): SessionState {
   return { ...createDefaultSession(), baselineInput: input, currentInput: input };
 }
@@ -206,5 +214,38 @@ describe('executeOptimization', () => {
     );
     expect(calls.some((call) => call.stage === 'format-repair')).toBe(true);
     expect(result.output).toBe('请调用 myApi 生成 3 个结果');
+  });
+
+  it('runs an independent review and revises the publish draft when issues are found', async () => {
+    stubChromeStorage();
+    const { calls } = mockProvider({
+      finalChunks: [publishText('draft')],
+      reviseChunks: [publishText('revised')],
+      stagePayloads: {
+        'self-review': { issues: [{ chapter: '3', problem: '缺少约束', fix: '补充约束' }] }
+      }
+    });
+    const result = await executeOptimization(
+      makeRequest({ tier: 'publish', session: makeSession('帮我写一份游戏设计规格') })
+    );
+    expect(calls.map((call) => call.stage)).toEqual(
+      expect.arrayContaining(['scene-intent', 'topic-plan', 'final', 'self-review', 'revise'])
+    );
+    expect(result.output).toBe(publishText('revised'));
+    expect(result.run.stages.find((stage) => stage.id === 'revise')?.status).toBe('done');
+  });
+
+  it('skips the revise call when the review finds no issues', async () => {
+    stubChromeStorage();
+    const { calls } = mockProvider({
+      finalChunks: [publishText('draft')],
+      stagePayloads: { 'self-review': { issues: [] } }
+    });
+    const result = await executeOptimization(
+      makeRequest({ tier: 'publish', session: makeSession('帮我写一份游戏设计规格') })
+    );
+    expect(calls.some((call) => call.stage === 'self-review')).toBe(true);
+    expect(calls.some((call) => call.stage === 'revise')).toBe(false);
+    expect(result.output).toBe(publishText('draft'));
   });
 });

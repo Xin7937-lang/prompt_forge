@@ -207,6 +207,12 @@ export function buildJsonStageMessages(
   ];
 }
 
+export interface ReviewIssue {
+  chapter?: unknown;
+  problem?: unknown;
+  fix?: unknown;
+}
+
 export function buildRepairMessages(
   context: PromptContext,
   output: string,
@@ -226,6 +232,34 @@ export function buildRepairMessages(
       role: 'user',
       content: [
         'Prior output:',
+        block('prior_output', output),
+        'Return the complete corrected result only.'
+      ].join('\n')
+    }
+  ];
+}
+
+export function buildReviseMessages(
+  context: PromptContext,
+  output: string,
+  issues: ReviewIssue[]
+): ChatMessage[] {
+  return [
+    {
+      role: 'system',
+      content: [
+        buildFinalSystemPrompt(context),
+        'An independent review pass found issues in the draft below.',
+        'Apply the review issues exactly. Keep every other chapter and requirement unchanged, and do not add unrelated content.',
+        'Return the complete corrected result only.'
+      ].join('\n\n')
+    },
+    {
+      role: 'user',
+      content: [
+        'Review issues:',
+        block('review_issues', JSON.stringify(issues, null, 2)),
+        'Draft output:',
         block('prior_output', output),
         'Return the complete corrected result only.'
       ].join('\n')
