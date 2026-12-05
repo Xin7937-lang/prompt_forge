@@ -4,6 +4,7 @@ import {
   buildPipelinePlan,
   chunkReferenceFile,
   detectLanguage,
+  detectSceneHeuristic,
   memoryWindows,
   prefilterReferenceChunks,
   splitLeadingCommand,
@@ -66,11 +67,36 @@ describe('prompt pipeline helpers', () => {
   it('maps each tier to its intended full-pipeline stages', () => {
     expect(buildPipelinePlan('basic', false, false).stages.map((stage) => stage.id)).toEqual(['final']);
     expect(buildPipelinePlan('standard', true, true).stages.map((stage) => stage.id)).toEqual([
-      'memory-windows',
-      'reference-relevance',
+      'context-selection',
+      'final'
+    ]);
+    expect(buildPipelinePlan('standard', false, false).stages.map((stage) => stage.id)).toEqual(['final']);
+    expect(buildPipelinePlan('advanced', true, false).stages.map((stage) => stage.id)).toEqual([
+      'scene-intent',
+      'context-selection',
+      'task-analysis',
       'final'
     ]);
     expect(buildPipelinePlan('publish', true, true).stages.map((stage) => stage.id)).toContain('topic-plan');
+  });
+
+  it('classifies the scene locally only when the signal is strong', () => {
+    expect(detectSceneHeuristic('用 React 写一个接口，部署后调试接口')).toEqual({
+      scene: 'software',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('设计一个游戏关卡，包含玩家角色、技能和装备')).toEqual({
+      scene: 'game',
+      confidence: 'high'
+    });
+    expect(detectSceneHeuristic('写一个游戏官网的前端页面')).toEqual({
+      scene: 'generic',
+      confidence: 'low'
+    });
+    expect(detectSceneHeuristic('帮我把这段话写得更清楚')).toEqual({
+      scene: 'generic',
+      confidence: 'low'
+    });
   });
 
   it('selects recent memory in the tier-specific windows', () => {

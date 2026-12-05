@@ -11,6 +11,7 @@ import type {
   ReferenceChunk,
   ReferenceFile,
   RunState,
+  SceneOverride,
   StageState,
   TierId,
   VersionRecord
@@ -24,6 +25,7 @@ export interface PipelineStagePlan {
   label: { zh: string; en: string };
   requiresMemory?: boolean;
   requiresReferences?: boolean;
+  requiresContext?: boolean;
 }
 
 export interface PipelinePlan {
@@ -46,6 +48,16 @@ export interface ValidationResult {
   valid: boolean;
   issues: string[];
 }
+
+export interface SceneDetection {
+  scene: Exclude<SceneOverride, 'auto'>;
+  confidence: 'high' | 'low';
+}
+
+const SOFTWARE_HINTS =
+  /(?:api|sdk|http|json|sql|css|html|代码|函数|接口|数据库|前端|后端|组件|部署|脚本|插件|算法|程序|开发|软件|工程|框架|服务端|客户端|网页|网站|应用|仓库|调试)/giu;
+const GAME_HINTS =
+  /(?:游戏|关卡|玩家|角色|副本|电竞|剧情|怪物|装备|技能|竞技|通关|gameplay|quest|npc|角色扮演|卡牌|射击|回合制)/giu;
 
 const STOP_WORDS = new Set([
   'the',
@@ -243,6 +255,16 @@ export function detectLanguage(text: string): LanguageDetection {
   };
 }
 
+export function detectSceneHeuristic(text: string): SceneDetection {
+  const software = (text.match(SOFTWARE_HINTS) ?? []).length;
+  const game = (text.match(GAME_HINTS) ?? []).length;
+  const top = Math.max(software, game);
+  if (top >= 2 && Math.abs(software - game) >= 2) {
+    return { scene: software > game ? 'software' : 'game', confidence: 'high' };
+  }
+  return { scene: 'generic', confidence: 'low' };
+}
+
 export function splitLeadingCommand(input: string, preserve: boolean): PrefixSplit {
   if (!preserve) return { prefix: '', body: input };
   const match = /^(\s*\/[^\s/]+)(\s+|$)/u.exec(input);
@@ -279,7 +301,7 @@ function stage(
   kind: PipelineStageKind,
   zh: string,
   en: string,
-  options: Pick<PipelineStagePlan, 'requiresMemory' | 'requiresReferences'> = {}
+  options: Pick<PipelineStagePlan, 'requiresMemory' | 'requiresReferences' | 'requiresContext'> = {}
 ): PipelineStagePlan {
   return { id, kind, label: { zh, en }, ...options };
 }
@@ -296,26 +318,20 @@ export function buildPipelinePlan(
       : []),
     ...(tier === 'standard'
       ? [
-          stage('memory-windows', 'json', '按时间窗筛选记忆', 'Filter memory windows', { requiresMemory: true }),
-          stage(
-            'reference-relevance',
-            'json',
-            '筛选参考资料',
-            'Filter reference materials',
-            { requiresReferences: true }
-          )
+          stage('context-selection', 'json', '筛选记忆与参考资料', 'Select memory and references', {
+            requiresContext: true
+          })
         ]
       : []),
     ...(tier === 'advanced' || tier === 'publish'
       ? [
           stage('scene-intent', 'json', '分析任务与场景', 'Analyze task and scene'),
-          stage('memory-windows', 'json', '按时间窗筛选记忆', 'Filter memory windows', { requiresMemory: true }),
           stage(
-            'reference-relevance',
+            'context-selection',
             'json',
-            '筛选参考资料',
-            'Filter reference materials',
-            { requiresReferences: true }
+            '筛选记忆与参考资料',
+            'Select memory and references',
+            { requiresContext: true }
           )
         ]
       : []),
@@ -331,6 +347,7 @@ export function buildPipelinePlan(
   const available = allStages.filter((item) => {
     if (item.requiresMemory && !hasMemory) return false;
     if (item.requiresReferences && !hasReferences) return false;
+    if (item.requiresContext && !hasMemory && !hasReferences) return false;
     return true;
   });
   const reservedFinal = available.filter((item) => item.id === 'final');

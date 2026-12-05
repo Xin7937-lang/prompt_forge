@@ -52,7 +52,7 @@ export const TIER_DEFINITIONS: Record<TierId, TierDefinition> = {
     calls: { zh: '多窗筛选 + 生成', en: 'Windowed filtering + generation' },
     usesMemory: true,
     usesReferences: true,
-    stages: ['memory-windows', 'reference-relevance', 'final'],
+    stages: ['context-selection', 'final'],
     defaultOutputTokens: 4000
   },
   advanced: {
@@ -63,10 +63,10 @@ export const TIER_DEFINITIONS: Record<TierId, TierDefinition> = {
       zh: '任务/开发意向分析，再结合记忆和资料。',
       en: 'Analyzes task intent before using memory and references.'
     },
-    calls: { zh: '任务分析 + 筛选 + 生成', en: 'Task analysis + filtering + generation' },
+    calls: { zh: '场景 + 筛选 + 任务分析 + 生成', en: 'Scene + selection + task analysis + generation' },
     usesMemory: true,
     usesReferences: true,
-    stages: ['scene-intent', 'memory-windows', 'reference-relevance', 'task-analysis', 'final'],
+    stages: ['scene-intent', 'context-selection', 'task-analysis', 'final'],
     defaultOutputTokens: 6000
   },
   publish: {
@@ -77,10 +77,10 @@ export const TIER_DEFINITIONS: Record<TierId, TierDefinition> = {
       zh: '主题规划后输出九章可验收规格和方案自评。',
       en: 'Plans the brief, then outputs a nine-chapter spec and self-review.'
     },
-    calls: { zh: '场景 + 主题 + 规格', en: 'Scene + topic plan + specification' },
+    calls: { zh: '场景 + 筛选 + 主题 + 规格 + 评审', en: 'Scene + selection + topics + spec + review' },
     usesMemory: true,
     usesReferences: true,
-    stages: ['scene-intent', 'memory-windows', 'reference-relevance', 'topic-plan', 'final'],
+    stages: ['scene-intent', 'context-selection', 'topic-plan', 'final', 'self-review'],
     defaultOutputTokens: 12000
   }
 };

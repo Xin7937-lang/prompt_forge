@@ -52,6 +52,21 @@ function mockProvider(options: {
   return { calls, fetchMock };
 }
 
+function stubChromeStorage(): void {
+  const sessionMap = new Map<string, unknown>();
+  const localMap = new Map<string, unknown>();
+  const area = (map: Map<string, unknown>) => ({
+    get: async (key: string) => ({ [key]: map.get(key) }),
+    set: async (items: Record<string, unknown>) => {
+      for (const [name, value] of Object.entries(items)) map.set(name, value);
+    },
+    remove: async (key: string | string[]) => {
+      for (const name of Array.isArray(key) ? key : [key]) map.delete(name);
+    }
+  });
+  vi.stubGlobal('chrome', { storage: { local: area(localMap), session: area(sessionMap) } });
+}
+
 function makeSession(input: string): SessionState {
   return { ...createDefaultSession(), baselineInput: input, currentInput: input };
 }
@@ -111,5 +126,57 @@ describe('executeOptimization', () => {
     expect(result.session.versions).toHaveLength(1);
     expect(result.session.memory).toHaveLength(1);
     expect(result.run.status).toBe('succeeded');
+  });
+
+  it('reuses cached selection results for an unchanged context', async () => {
+    stubChromeStorage();
+    const { calls } = mockProvider({
+      finalChunks: ['Standard result'],
+      stagePayloads: {
+        'context-selection': {
+          memoryIncludeIds: [],
+          referenceIncludeIds: [],
+          rationale: 'ok'
+        }
+      }
+    });
+    const sessionWithReference: SessionState = {
+      ...makeSession('Summarize the notes'),
+      memoryEnabled: false,
+      references: [
+        {
+          id: 'file-1',
+          name: 'notes.md',
+          content: '# Notes\n\nProject notes.',
+          size: 30,
+          type: 'text/markdown',
+          addedAt: 1
+        }
+      ]
+    };
+    const first = await executeOptimization(
+      makeRequest({ tier: 'standard', session: sessionWithReference })
+    );
+    const second = await executeOptimization(
+      makeRequest({ tier: 'standard', session: sessionWithReference, runId: 'run-2' })
+    );
+    expect(first.output).toBe('Standard result');
+    expect(second.output).toBe('Standard result');
+    expect(calls.filter((call) => call.stage === 'context-selection')).toHaveLength(1);
+    expect(calls.filter((call) => call.stage === 'final')).toHaveLength(2);
+  });
+
+  it('skips the scene-intent model call when the local heuristic is confident', async () => {
+    stubChromeStorage();
+    const { calls } = mockProvider({ finalChunks: ['Advanced result'] });
+    const result = await executeOptimization(
+      makeRequest({
+        tier: 'advanced',
+        session: makeSession('用 React 写接口并部署，调试接口')
+      })
+    );
+    expect(calls.some((call) => call.stage === 'scene-intent')).toBe(false);
+    expect(result.run.detectedScene).toBe('software');
+    expect(result.run.stages.find((stage) => stage.id === 'scene-intent')?.status).toBe('skipped');
   });
 });
