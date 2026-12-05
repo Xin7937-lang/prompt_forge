@@ -192,6 +192,21 @@ export async function clearSession(): Promise<void> {
   await chrome.storage.session.remove(SESSION_KEY);
 }
 
+export async function recoverStaleRun(hasActiveRun: boolean): Promise<void> {
+  if (!isStorageAvailable() || hasActiveRun) return;
+  const session = await getSession();
+  const run = session.lastRun;
+  if (run?.status !== 'running') return;
+  session.lastRun = {
+    ...run,
+    status: 'failed',
+    error: 'The run was interrupted when the extension restarted.',
+    currentStageId: undefined,
+    updatedAt: Date.now()
+  };
+  await saveSession(session);
+}
+
 export async function clearApiKey(): Promise<void> {
   if (!isStorageAvailable()) return;
   await Promise.all([
