@@ -216,6 +216,20 @@ describe('executeOptimization', () => {
     expect(result.output).toBe('请调用 myApi 生成 3 个结果');
   });
 
+  it('keeps the result and warns when a dropped element cannot be restored', async () => {
+    stubChromeStorage();
+    mockProvider({
+      finalChunks: ['请调用 myApi 生成结果'],
+      repairChunks: ['请调用 myApi 生成结果']
+    });
+    const result = await executeOptimization(
+      makeRequest({ session: makeSession('调用 myApi 生成 3 个结果') })
+    );
+    expect(result.run.status).toBe('succeeded');
+    expect(result.output).toBe('请调用 myApi 生成结果');
+    expect(result.run.warning).toContain('3个');
+  });
+
   it('runs an independent review and revises the publish draft when issues are found', async () => {
     stubChromeStorage();
     const { calls } = mockProvider({
