@@ -601,6 +601,15 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     }
   }
 
+  function stageLabel(stage: { id: string; label: string }): string {
+    const zh = uiLanguage() === 'zh';
+    if (stage.id === 'final') return zh ? '生成最终结果' : 'Generate final result';
+    if (stage.id === 'format-repair') return zh ? '修复输出' : 'Repair output';
+    if (stage.id === 'self-review') return zh ? '评审终稿' : 'Review final output';
+    if (stage.id === 'revise') return zh ? '修订终稿' : 'Revise output';
+    return stage.label;
+  }
+
   function renderRun(): void {
     const run = state.session.lastRun;
     const running = optimisticRunning || state.running || run?.status === 'running';
@@ -641,15 +650,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
       dot.className = 'stage-dot';
       const label = document.createElement('span');
       label.className = 'stage-label';
-      label.textContent = stage.id === 'final'
-        ? uiLanguage() === 'zh'
-          ? '生成最终结果'
-          : 'Generate final result'
-        : stage.id === 'format-repair'
-          ? uiLanguage() === 'zh'
-            ? '修复输出'
-            : 'Repair output'
-          : stage.label;
+      label.textContent = stageLabel(stage);
       chip.append(dot, label);
       stageList.append(chip);
     });

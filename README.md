@@ -8,7 +8,7 @@ Prompt Forge is a Chromium Manifest V3 extension that turns a pasted request int
 | Lite | Continues the latest confirmed memory round. |
 | Standard | Filters recent, mid-range, and older session memory plus relevant user-provided files. |
 | Advanced | Adds task and scene analysis before producing the result. |
-| Publish | Produces a nine-chapter specification followed by a solution self-review. |
+| Publish | Produces a nine-chapter specification, reviews it in an independent call, and revises it when the review finds issues. |
 
 The original prompt remains an immutable baseline. Results are separate, editable Markdown, with copy, clear, restore, local diff, and up to ten session versions.
 
@@ -53,7 +53,7 @@ Prompt Forge sends `POST {Base URL}/chat/completions`. HTTPS is required for rem
 
 ## Implementation notes
 
-The pipeline uses local language detection, protected leading-command handling, structure-aware reference chunking, keyword pre-filtering, bounded context, deterministic Publish contract checks, and one optional format-repair call. Intermediate planning calls use JSON; only the final Markdown stage streams.
+The pipeline uses local language and scene detection, protected leading-command handling, structure-aware reference chunking, keyword pre-filtering, one merged memory/reference selection call whose result is cached per unchanged context, bounded context, deterministic required-element coverage and Publish contract checks, an independent Publish review call with a conditional revision, and one optional format-repair call. Intermediate planning calls use JSON; only the final Markdown stage streams, and progress updates are throttled.
 
 The tiered behavior was independently reimplemented from the publicly described ideas in [Fishsb/dsh-prompt-enhancer](https://github.com/Fishsb/dsh-prompt-enhancer). This project does not copy that repository's source code or prompt text.
 
