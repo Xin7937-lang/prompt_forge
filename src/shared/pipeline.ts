@@ -375,9 +375,57 @@ export function trimMemory(memory: MemoryEntry[], max = MAX_MEMORY_ENTRIES): Mem
   return [...memory].sort((left, right) => left.createdAt - right.createdAt).slice(-max);
 }
 
-export function validateFinalOutput(tier: TierId, output: string): ValidationResult {
+const MAX_REQUIRED_ELEMENTS = 32;
+const MAX_ELEMENT_LENGTH = 80;
+const TECHNICAL_TOKEN = /[A-Za-z0-9][A-Za-z0-9_\-./]+/g;
+const QUOTED_LITERAL = /"([^"\n]{2,80})"|\u201c([^\u201d\n]{2,80})\u201d|\u300c([^\u300d\n]{2,80})\u300d/g;
+const NUMBER_WITH_UNIT =
+  /\d+(?:\.\d+)?\s*(?:%|ms|px|em|rem|fps|kb|mb|gb|tokens?|s|字|秒|毫秒|分钟|小时|天|个|条|次|章|集|种|款|位|岁|年|月|日|元|号)/giu;
+
+function compact(value: string): string {
+  return value.replace(/\s+/g, '').toLowerCase();
+}
+
+function isTechnicalToken(token: string): boolean {
+  if (token.length > MAX_ELEMENT_LENGTH) return false;
+  if (/[._-]$/.test(token)) return false;
+  if (!/[A-Za-z]/.test(token)) return false;
+  return /[A-Z0-9_/]/.test(token.slice(1));
+}
+
+export function extractRequiredElements(input: string): string[] {
+  const elements = new Set<string>();
+  const slash = /^\s*(\/[^\s/]+)/u.exec(input);
+  if (slash) elements.add(slash[1]);
+  for (const match of input.matchAll(QUOTED_LITERAL)) {
+    const literal = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (literal) elements.add(literal);
+  }
+  for (const match of input.matchAll(TECHNICAL_TOKEN)) {
+    if (isTechnicalToken(match[0])) elements.add(match[0]);
+  }
+  for (const match of input.matchAll(NUMBER_WITH_UNIT)) {
+    elements.add(match[0].replace(/\s+/g, ''));
+  }
+  return [...elements].slice(0, MAX_REQUIRED_ELEMENTS);
+}
+
+export function findMissingElements(input: string, output: string): string[] {
+  const compactOutput = compact(output);
+  return extractRequiredElements(input).filter(
+    (element) => !compactOutput.includes(compact(element))
+  );
+}
+
+export function validateFinalOutput(tier: TierId, output: string, input = ''): ValidationResult {
   const issues: string[] = [];
   if (!output.trim()) issues.push('The model returned an empty result.');
+  if (input.trim()) {
+    const missing = findMissingElements(input, output);
+    if (missing.length) {
+      issues.push(`The output dropped required element(s) from the input: ${missing.slice(0, 8).join(', ')}.`);
+    }
+  }
   if (tier === 'publish') {
     const chapterMatches = output.match(
       /^(?:\s*)(?:[一二三四五六七八九][、.)]|[1-9][.)])\s*.+$/gmu

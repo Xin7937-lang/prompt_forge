@@ -5,6 +5,8 @@ import {
   chunkReferenceFile,
   detectLanguage,
   detectSceneHeuristic,
+  extractRequiredElements,
+  findMissingElements,
   memoryWindows,
   prefilterReferenceChunks,
   splitLeadingCommand,
@@ -120,6 +122,26 @@ describe('prompt pipeline helpers', () => {
     expect(validateFinalOutput('publish', valid).valid).toBe(true);
     expect(validateFinalOutput('publish', '1. Goal\n2. Scope').valid).toBe(false);
     expect(validateFinalOutput('basic', 'A clear prompt').valid).toBe(true);
+  });
+
+  it('extracts only high-confidence required elements from the input', () => {
+    expect(extractRequiredElements('调用 myApi v2 生成 3 个结果，时长 30 秒，不要输出多余内容')).toEqual([
+      'myApi',
+      'v2',
+      '3个',
+      '30秒'
+    ]);
+    expect(extractRequiredElements('write a clearer prompt about the release')).toEqual([]);
+    expect(extractRequiredElements('/plan 整理 src/main.ts 的改动')).toEqual(['/plan', 'src/main.ts']);
+    expect(extractRequiredElements('把“限时秒杀”写成一句提示词')).toEqual(['限时秒杀']);
+  });
+
+  it('reports input elements that the output dropped', () => {
+    const input = '调用 myApi 生成 3 个结果';
+    expect(findMissingElements(input, '请调用 myApi 生成 3 个结果')).toEqual([]);
+    expect(findMissingElements(input, '请调用 myApi 生成结果')).toEqual(['3个']);
+    expect(validateFinalOutput('basic', '请调用 myApi 生成结果', input).valid).toBe(false);
+    expect(validateFinalOutput('basic', '请调用 myApi 生成 3 个结果', input).valid).toBe(true);
   });
 
   it('limits history without changing tier definitions', () => {

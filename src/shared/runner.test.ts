@@ -29,6 +29,8 @@ interface FetchCall {
 
 function mockProvider(options: {
   finalChunks: string[];
+  repairChunks?: string[];
+  reviseChunks?: string[];
   stagePayloads?: Record<string, unknown>;
 }) {
   const calls: FetchCall[] = [];
@@ -39,14 +41,27 @@ function mockProvider(options: {
     };
     const system = body.messages[0].content;
     const user = body.messages[1].content;
-    const stage = body.stream ? 'final' : (/^Stage: (\S+)/m.exec(user)?.[1] ?? 'final');
+    const isPlanning = system.includes('Required JSON shape');
+    const stage = isPlanning
+      ? (/^Stage: (\S+)/m.exec(user)?.[1] ?? 'unknown')
+      : system.includes('deterministic contract check')
+        ? 'format-repair'
+        : system.includes('review issues')
+          ? 'revise'
+          : 'final';
+    const chunks =
+      stage === 'format-repair'
+        ? (options.repairChunks ?? options.finalChunks)
+        : stage === 'revise'
+          ? (options.reviseChunks ?? options.finalChunks)
+          : options.finalChunks;
     calls.push({ stage, stream: Boolean(body.stream) });
-    if (body.stream) return sseResponse(options.finalChunks);
-    if (system.includes('Required JSON shape')) {
+    if (body.stream) return sseResponse(chunks);
+    if (isPlanning) {
       const payload = options.stagePayloads?.[stage] ?? { ok: true };
       return jsonCompletion(JSON.stringify(payload));
     }
-    return jsonCompletion(options.finalChunks.join(''));
+    return jsonCompletion(chunks.join(''));
   });
   vi.stubGlobal('fetch', fetchMock);
   return { calls, fetchMock };
@@ -178,5 +193,18 @@ describe('executeOptimization', () => {
     expect(calls.some((call) => call.stage === 'scene-intent')).toBe(false);
     expect(result.run.detectedScene).toBe('software');
     expect(result.run.stages.find((stage) => stage.id === 'scene-intent')?.status).toBe('skipped');
+  });
+
+  it('repairs the output when a required input element is dropped', async () => {
+    stubChromeStorage();
+    const { calls } = mockProvider({
+      finalChunks: ['请调用 myApi 生成结果'],
+      repairChunks: ['请调用 myApi 生成 3 个结果']
+    });
+    const result = await executeOptimization(
+      makeRequest({ session: makeSession('调用 myApi 生成 3 个结果') })
+    );
+    expect(calls.some((call) => call.stage === 'format-repair')).toBe(true);
+    expect(result.output).toBe('请调用 myApi 生成 3 个结果');
   });
 });
