@@ -12,6 +12,13 @@ const API_KEY_KEY = 'promptForgeApiKey';
 const SESSION_API_KEY_KEY = 'promptForgeSessionApiKey';
 const SESSION_KEY = 'promptForgeSession';
 const AUTHORIZED_ORIGIN_KEY = 'promptForgeAuthorizedOrigin';
+const STAGE_CACHE_KEY = 'promptForgeStageCache';
+const STAGE_CACHE_LIMIT = 20;
+
+interface StageCacheEntry {
+  createdAt: number;
+  value: Record<string, unknown>;
+}
 
 const freshSession = (): SessionState => ({
   baselineInput: '',
@@ -189,7 +196,44 @@ export async function saveSession(session: SessionState): Promise<SessionState> 
 
 export async function clearSession(): Promise<void> {
   if (!isStorageAvailable()) return;
-  await chrome.storage.session.remove(SESSION_KEY);
+  await chrome.storage.session.remove([SESSION_KEY, STAGE_CACHE_KEY]);
+}
+
+function readStageCache(value: unknown): Record<string, StageCacheEntry> {
+  return value && typeof value === 'object' ? { ...(value as Record<string, StageCacheEntry>) } : {};
+}
+
+export async function getStageCache(key: string): Promise<Record<string, unknown> | undefined> {
+  if (!isStorageAvailable()) return undefined;
+  const stored = await chrome.storage.session.get(STAGE_CACHE_KEY);
+  const entry = readStageCache(stored[STAGE_CACHE_KEY])[key];
+  return entry && typeof entry === 'object' ? entry.value : undefined;
+}
+
+export async function setStageCache(key: string, value: Record<string, unknown>): Promise<void> {
+  if (!isStorageAvailable()) return;
+  const stored = await chrome.storage.session.get(STAGE_CACHE_KEY);
+  const cache = readStageCache(stored[STAGE_CACHE_KEY]);
+  cache[key] = { createdAt: Date.now(), value };
+  const trimmed = Object.entries(cache)
+    .sort((left, right) => right[1].createdAt - left[1].createdAt)
+    .slice(0, STAGE_CACHE_LIMIT);
+  await chrome.storage.session.set({ [STAGE_CACHE_KEY]: Object.fromEntries(trimmed) });
+}
+
+export async function recoverStaleRun(hasActiveRun: boolean): Promise<void> {
+  if (!isStorageAvailable() || hasActiveRun) return;
+  const session = await getSession();
+  const run = session.lastRun;
+  if (run?.status !== 'running') return;
+  session.lastRun = {
+    ...run,
+    status: 'failed',
+    error: 'The run was interrupted when the extension restarted.',
+    currentStageId: undefined,
+    updatedAt: Date.now()
+  };
+  await saveSession(session);
 }
 
 export async function clearApiKey(): Promise<void> {

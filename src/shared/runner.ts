@@ -3,6 +3,7 @@ import { CALL_CAP, MAX_MEMORY_ENTRIES, TIER_DEFINITIONS } from './constants';
 import {
   buildPipelinePlan,
   createRunState,
+  detectSceneHeuristic,
   memoryWindows,
   prefilterReferenceChunks,
   splitLeadingCommand,
@@ -16,6 +17,8 @@ import {
   buildFinalUserMessage,
   buildJsonStageMessages,
   buildRepairMessages,
+  buildReviseMessages,
+  type ReviewIssue,
   type PromptContext
 } from './prompts';
 import type {
@@ -29,6 +32,7 @@ import type {
 } from './types';
 import { chunkReferenceFile, detectLanguage } from './pipeline';
 import { diffLines } from './diff';
+import { getStageCache, setStageCache } from './storage';
 
 export interface RunRequest {
   runId: string;
@@ -61,24 +65,27 @@ function safeString(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-function selectedMemoryFromJson(
-  value: Record<string, unknown>,
-  candidates: MemoryEntry[]
-): MemoryEntry[] {
-  const ids = Array.isArray(value.includeIds)
-    ? value.includeIds.filter((id): id is string => typeof id === 'string')
+function fnv1aHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16);
+}
+
+function idsFromJson(value: Record<string, unknown>, key: string): string[] {
+  return Array.isArray(value[key])
+    ? (value[key] as unknown[]).filter((id): id is string => typeof id === 'string')
     : [];
+}
+
+function selectMemoryByIds(ids: string[], candidates: MemoryEntry[]): MemoryEntry[] {
   const selected = candidates.filter((entry) => ids.includes(entry.id));
   return selected.length ? selected : candidates.slice(0, 3);
 }
 
-function selectedReferencesFromJson(
-  value: Record<string, unknown>,
-  candidates: ReferenceChunk[]
-): ReferenceChunk[] {
-  const ids = Array.isArray(value.includeIds)
-    ? value.includeIds.filter((id): id is string => typeof id === 'string')
-    : [];
+function selectReferencesByIds(ids: string[], candidates: ReferenceChunk[]): ReferenceChunk[] {
   const selected = candidates.filter((chunk) => ids.includes(chunk.id));
   return selected.length ? selected : candidates.slice(0, 12);
 }
@@ -124,7 +131,7 @@ function stageCandidateText(
   references: ReferenceChunk[],
   analysis: Record<string, unknown>
 ): string {
-  if (stage.id === 'memory-relevance' || stage.id === 'memory-windows') {
+  if (stage.id === 'memory-relevance') {
     return JSON.stringify(
       memory.map((entry) => ({
         id: entry.id,
@@ -136,13 +143,21 @@ function stageCandidateText(
       2
     );
   }
-  if (stage.id === 'reference-relevance') {
+  if (stage.id === 'context-selection') {
     return JSON.stringify(
-      references.map((chunk) => ({
-        id: chunk.id,
-        source: `${chunk.fileName}${chunk.headingPath.length ? ` > ${chunk.headingPath.join(' > ')}` : ''}`,
-        content: chunk.content
-      })),
+      {
+        memory: memory.map((entry) => ({
+          id: entry.id,
+          input: entry.input,
+          output: entry.output,
+          editDirection: entry.editDirection
+        })),
+        references: references.map((chunk) => ({
+          id: chunk.id,
+          source: `${chunk.fileName}${chunk.headingPath.length ? ` > ${chunk.headingPath.join(' > ')}` : ''}`,
+          content: chunk.content
+        }))
+      },
       null,
       2
     );
@@ -207,6 +222,15 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     run.callCount = callCount;
     run.updatedAt = Date.now();
     await onUpdate(structuredClone(run));
+  };
+
+  let throttleTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleUpdate = (): void => {
+    if (throttleTimer) return;
+    throttleTimer = setTimeout(() => {
+      throttleTimer = undefined;
+      void update();
+    }, 100);
   };
 
   const callStage = async (
@@ -296,17 +320,19 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
           (delta) => {
             partial += delta;
             run.output = partial;
-            void update();
+            scheduleUpdate();
           }
         );
         const candidate = prefixSplit.prefix ? `${prefixSplit.prefix} ${finalResult.trim()}` : finalResult.trim();
+        let accepted = candidate;
         run.output = candidate;
-        const validation = validateFinalOutput(tier, candidate);
+        const validation = validateFinalOutput(tier, candidate, currentBody);
+        let missingElements = validation.missingElements;
         if (!validation.valid) {
           const repairStage: PipelineStagePlan = {
             id: 'format-repair',
             kind: 'final',
-            label: { zh: '修复输出格式', en: 'Repair output format' }
+            label: { zh: '修复输出', en: 'Repair output' }
           };
           run.stages.push({ id: repairStage.id, label: repairStage.label.en, status: 'pending' });
           markStage(run, repairStage.id, 'running');
@@ -319,22 +345,90 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
             (delta) => {
               partial += delta;
               run.output = partial;
-              void update();
+              scheduleUpdate();
             }
           );
           const repairedCandidate = prefixSplit.prefix
             ? `${prefixSplit.prefix} ${repaired.trim()}`
             : repaired.trim();
-          const repairedValidation = validateFinalOutput(tier, repairedCandidate);
-          if (!repairedValidation.valid) {
+          const repairedValidation = validateFinalOutput(tier, repairedCandidate, currentBody);
+          if (repairedValidation.formatIssues.length) {
             throw new ApiError(
               'protocol',
-              `The model output did not satisfy the ${tier} contract: ${repairedValidation.issues.join(' ')}`,
+              `The model output did not satisfy the ${tier} contract: ${repairedValidation.formatIssues.join(' ')}`,
               { retryable: false }
             );
           }
-          run.output = repairedCandidate;
+          missingElements = repairedValidation.missingElements;
+          accepted = repairedCandidate;
+          run.output = accepted;
           markStage(run, repairStage.id, 'done');
+        }
+        if (missingElements.length) run.warning = missingElements.slice(0, 8).join(', ');
+        if (tier === 'publish') {
+          const reviewStage: PipelineStagePlan = {
+            id: 'self-review',
+            kind: 'json',
+            label: { zh: '评审终稿', en: 'Review final output' }
+          };
+          run.stages.push({ id: reviewStage.id, label: reviewStage.label.en, status: 'pending' });
+          markStage(run, reviewStage.id, 'running');
+          await update();
+          const reviewPayload = JSON.stringify({
+            output: accepted,
+            deterministicReport: validateFinalOutput(tier, accepted, currentBody).issues
+          });
+          const reviewText = await callStage(
+            reviewStage,
+            buildJsonStageMessages(reviewStage.id, context, reviewPayload),
+            false
+          );
+          const review = parseJsonObject(reviewText);
+          const issues: ReviewIssue[] = (Array.isArray(review.issues) ? review.issues : []).filter(
+            (issue): issue is ReviewIssue => Boolean(issue) && typeof issue === 'object'
+          );
+          markStage(run, reviewStage.id, 'done');
+          await update();
+
+          if (issues.length) {
+            const reviseStage: PipelineStagePlan = {
+              id: 'revise',
+              kind: 'final',
+              label: { zh: '修订终稿', en: 'Revise output' }
+            };
+            run.stages.push({ id: reviseStage.id, label: reviseStage.label.en, status: 'pending' });
+            markStage(run, reviseStage.id, 'running');
+            await update();
+            let revisePartial = '';
+            const revised = await callStage(
+              reviseStage,
+              buildReviseMessages(context, accepted, issues),
+              settings.stream,
+              (delta) => {
+                revisePartial += delta;
+                run.output = revisePartial;
+                scheduleUpdate();
+              }
+            );
+            const revisedCandidate = prefixSplit.prefix
+              ? `${prefixSplit.prefix} ${revised.trim()}`
+              : revised.trim();
+            const revisedValidation = validateFinalOutput(tier, revisedCandidate, currentBody);
+            if (revisedValidation.formatIssues.length) {
+              throw new ApiError(
+                'protocol',
+                `The revised output did not satisfy the ${tier} contract: ${revisedValidation.formatIssues.join(' ')}`,
+                { retryable: false }
+              );
+            }
+            if (revisedValidation.coverageIssues.length) {
+              run.warning = revisedValidation.missingElements.slice(0, 8).join(', ');
+            }
+            accepted = revisedCandidate;
+            run.output = accepted;
+            markStage(run, reviseStage.id, 'done');
+            await update();
+          }
         }
         markStage(run, stage.id, 'done');
         await update();
@@ -354,23 +448,54 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         analysis
       };
       const candidateText = stageCandidateText(stage, allMemory, context.references, analysis);
-      const jsonText = await callStage(stage, buildJsonStageMessages(stage.id, context, candidateText), false);
-      const json = parseJsonObject(jsonText);
+      if (stage.id === 'scene-intent') {
+        const heuristic = detectSceneHeuristic(currentBody);
+        if (heuristic.confidence === 'high') {
+          scene = session.sceneOverride === 'auto' ? heuristic.scene : session.sceneOverride;
+          analysis = { ...analysis, scene, developmentIntent: false, sceneSource: 'heuristic' };
+          run.detectedScene = scene;
+          markStage(run, stage.id, 'skipped');
+          await update();
+          continue;
+        }
+      }
+      const cacheKey = fnv1aHash(
+        JSON.stringify([
+          stage.id,
+          tier,
+          currentBody,
+          settings.model,
+          settings.baseUrl,
+          allMemory,
+          context.references,
+          candidateText
+        ])
+      );
+      const cached = await getStageCache(cacheKey);
+      let json: Record<string, unknown>;
+      if (cached) {
+        json = cached;
+      } else {
+        const jsonText = await callStage(stage, buildJsonStageMessages(stage.id, context, candidateText), false);
+        json = parseJsonObject(jsonText);
+        await setStageCache(cacheKey, json);
+      }
       if (stage.id === 'scene-intent') {
         scene = session.sceneOverride === 'auto' ? sceneFromJson(json) : session.sceneOverride;
         analysis = { ...analysis, scene, developmentIntent: json.developmentIntent === true };
         run.detectedScene = scene;
-      } else if (stage.id === 'memory-relevance' || stage.id === 'memory-windows') {
-        selectedMemory = selectedMemoryFromJson(json, allMemory);
+      } else if (stage.id === 'memory-relevance') {
+        selectedMemory = selectMemoryByIds(idsFromJson(json, 'includeIds'), allMemory);
         analysis = { ...analysis, memorySelection: json };
-      } else if (stage.id === 'reference-relevance') {
+      } else if (stage.id === 'context-selection') {
+        selectedMemory = selectMemoryByIds(idsFromJson(json, 'memoryIncludeIds'), allMemory);
         selectedReferences = withContextBudget(
-          selectedReferencesFromJson(json, context.references),
+          selectReferencesByIds(idsFromJson(json, 'referenceIncludeIds'), context.references),
           selectedMemory,
           currentBody,
           settings.contextBudget
         );
-        analysis = { ...analysis, referenceSelection: json };
+        analysis = { ...analysis, contextSelection: json };
       } else {
         analysis = { ...analysis, [stage.id]: json };
       }
@@ -432,6 +557,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
     throw error;
   } finally {
     clearTimeout(timeoutId);
+    if (throttleTimer) clearTimeout(throttleTimer);
     request.signal.removeEventListener('abort', forwardAbort);
   }
 }

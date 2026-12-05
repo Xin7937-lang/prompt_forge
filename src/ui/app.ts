@@ -92,6 +92,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
   let sessionSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let sessionWriteChain: Promise<void> = Promise.resolve();
+  const maxOutputDrafts: Partial<Record<TierId, number>> = {};
 
   const port = chrome.runtime.connect({ name: `prompt-forge-${surface}` });
 
@@ -600,6 +601,20 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     }
   }
 
+  function stageLabel(stage: { id: string; label: string }): string {
+    const zh = uiLanguage() === 'zh';
+    if (stage.id === 'final') return zh ? '生成最终结果' : 'Generate final result';
+    if (stage.id === 'format-repair') return zh ? '修复输出' : 'Repair output';
+    if (stage.id === 'self-review') return zh ? '评审终稿' : 'Review final output';
+    if (stage.id === 'revise') return zh ? '修订终稿' : 'Revise output';
+    if (stage.id === 'scene-intent') return zh ? '分析任务与场景' : 'Analyze task and scene';
+    if (stage.id === 'context-selection') return zh ? '筛选记忆与参考资料' : 'Select memory and references';
+    if (stage.id === 'topic-plan') return zh ? '规划规格主题' : 'Plan specification topics';
+    if (stage.id === 'task-analysis') return zh ? '整理任务约束' : 'Structure task constraints';
+    if (stage.id === 'memory-relevance') return zh ? '判定最近一轮记忆' : 'Check the latest memory round';
+    return stage.label;
+  }
+
   function renderRun(): void {
     const run = state.session.lastRun;
     const running = optimisticRunning || state.running || run?.status === 'running';
@@ -619,7 +634,9 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     } else if (run?.status === 'cancelled') {
       statusMessage.textContent = copy('statusCancelled');
     } else if (run?.status === 'succeeded') {
-      statusMessage.textContent = copy('statusDone');
+      statusMessage.textContent = run.warning
+        ? `${copy('statusDone')} · ${copy('coverageWarning')} ${run.warning}`
+        : copy('statusDone');
     } else if (running) {
       statusMessage.textContent = copy('statusRunning');
     } else {
@@ -640,15 +657,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
       dot.className = 'stage-dot';
       const label = document.createElement('span');
       label.className = 'stage-label';
-      label.textContent = stage.id === 'final'
-        ? uiLanguage() === 'zh'
-          ? '生成最终结果'
-          : 'Generate final result'
-        : stage.id === 'format-repair'
-          ? uiLanguage() === 'zh'
-            ? '修复输出格式'
-            : 'Repair output format'
-          : stage.label;
+      label.textContent = stageLabel(stage);
       chip.append(dot, label);
       stageList.append(chip);
     });
@@ -710,7 +719,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     if (!state.session.references.length) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
-      empty.textContent = copy('noVersions').replace(/versions/i, 'reference files');
+      empty.textContent = copy('noReferences');
       list.append(empty);
       return;
     }
@@ -804,7 +813,9 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     byId<HTMLInputElement>('temperature').value =
       state.settings.temperature === null ? '' : String(state.settings.temperature);
     byId<HTMLInputElement>('contextBudget').value = String(state.settings.contextBudget);
-    byId<HTMLInputElement>('maxOutput').value = String(state.settings.maxOutputTokens[selectedTier]);
+    byId<HTMLInputElement>('maxOutput').value = String(
+      maxOutputDrafts[selectedTier] ?? state.settings.maxOutputTokens[selectedTier]
+    );
     byId<HTMLInputElement>('requestTimeout').value = String(state.settings.requestTimeoutMs);
     byId<HTMLInputElement>('pipelineTimeout').value = String(state.settings.pipelineTimeoutMs);
     byId<HTMLInputElement>('stream').checked = state.settings.stream;
@@ -877,7 +888,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
       contextBudget: Number(byId<HTMLInputElement>('contextBudget').value),
       maxOutputTokens: {
         ...state.settings.maxOutputTokens,
-        [selectedTier]: Number(byId<HTMLInputElement>('maxOutput').value)
+        ...maxOutputDrafts
       },
       requestTimeoutMs: Number(byId<HTMLInputElement>('requestTimeout').value),
       pipelineTimeoutMs: Number(byId<HTMLInputElement>('pipelineTimeout').value),
@@ -903,6 +914,7 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     });
     if (!response.ok || !response.settings) throw new Error(response.message ?? 'Settings could not be saved.');
     state.settings = response.settings;
+    for (const tier of Object.keys(maxOutputDrafts) as TierId[]) delete maxOutputDrafts[tier];
     state.hasApiKey = clearKey ? false : Boolean(byId<HTMLInputElement>('apiKey').value.trim()) || state.hasApiKey;
     settingsDirty = false;
     if (!state.settings.rememberApiKey) byId<HTMLInputElement>('apiKey').value = '';
@@ -1204,9 +1216,20 @@ export function createApp(root: HTMLElement, surface: Surface): void {
 
     document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('#panel-settings input, #panel-settings select').forEach((field) => {
       field.addEventListener('input', () => {
+        if (field.id === 'maxOutput') {
+          const raw = (field as HTMLInputElement).value.trim();
+          const value = Number(raw);
+          if (raw && Number.isFinite(value)) {
+            maxOutputDrafts[selectedTier] = value;
+          } else {
+            delete maxOutputDrafts[selectedTier];
+          }
+          return;
+        }
         settingsDirty = true;
       });
       field.addEventListener('change', () => {
+        if (field.id === 'maxOutput') return;
         settingsDirty = true;
         if (field.id === 'uiLanguage') {
           state.settings.uiLanguage = field.value as PersistedSettings['uiLanguage'];

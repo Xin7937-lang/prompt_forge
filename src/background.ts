@@ -9,6 +9,7 @@ import {
   getPublicState,
   getSession,
   getSettings,
+  recoverStaleRun,
   saveApiKey,
   saveSession,
   saveSettings,
@@ -177,7 +178,6 @@ async function handleMessage(message: ClientMessage): Promise<MessageResponse> {
     }
     case 'test-connection': {
       const result = await handleTest(message.settings);
-      broadcast({ type: 'toast', level: 'success', message: result });
       return { ok: true, message: result };
     }
     case 'set-multicall-consent': {
@@ -222,7 +222,9 @@ async function handleMessage(message: ClientMessage): Promise<MessageResponse> {
 chrome.runtime.onConnect.addListener((port) => {
   ports.add(port);
   port.onDisconnect.addListener(() => ports.delete(port));
-  void getPublicState().then((state) => post(port, { type: 'state', state }));
+  void recoverStaleRun(Boolean(activeController))
+    .then(() => getPublicState())
+    .then((state) => post(port, { type: 'state', state }));
 });
 
 chrome.runtime.onMessage.addListener((message: ClientMessage, _sender, sendResponse) => {

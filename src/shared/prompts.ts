@@ -165,10 +165,11 @@ function jsonContract(stageId: string): string {
     case 'scene-intent':
       return '{"scene":"software|game|generic","developmentIntent":true|false,"reason":"short explanation"}';
     case 'memory-relevance':
-    case 'memory-windows':
       return '{"includeIds":["memory-id"],"rationale":"short explanation"}';
-    case 'reference-relevance':
-      return '{"includeIds":["reference-chunk-id"],"notes":{"reference-chunk-id":"short reason"}}';
+    case 'context-selection':
+      return '{"memoryIncludeIds":["memory-id"],"referenceIncludeIds":["reference-chunk-id"],"rationale":"short explanation"}';
+    case 'self-review':
+      return '{"issues":[{"chapter":"...","problem":"...","fix":"..."}]}';
     case 'task-analysis':
       return '{"goal":"...","constraints":["..."],"deliverable":"...","ambiguities":["..."],"defaults":["..."]}';
     case 'topic-plan':
@@ -206,6 +207,12 @@ export function buildJsonStageMessages(
   ];
 }
 
+export interface ReviewIssue {
+  chapter?: unknown;
+  problem?: unknown;
+  fix?: unknown;
+}
+
 export function buildRepairMessages(
   context: PromptContext,
   output: string,
@@ -225,6 +232,34 @@ export function buildRepairMessages(
       role: 'user',
       content: [
         'Prior output:',
+        block('prior_output', output),
+        'Return the complete corrected result only.'
+      ].join('\n')
+    }
+  ];
+}
+
+export function buildReviseMessages(
+  context: PromptContext,
+  output: string,
+  issues: ReviewIssue[]
+): ChatMessage[] {
+  return [
+    {
+      role: 'system',
+      content: [
+        buildFinalSystemPrompt(context),
+        'An independent review pass found issues in the draft below.',
+        'Apply the review issues exactly. Keep every other chapter and requirement unchanged, and do not add unrelated content.',
+        'Return the complete corrected result only.'
+      ].join('\n\n')
+    },
+    {
+      role: 'user',
+      content: [
+        'Review issues:',
+        block('review_issues', JSON.stringify(issues, null, 2)),
+        'Draft output:',
         block('prior_output', output),
         'Return the complete corrected result only.'
       ].join('\n')

@@ -11,6 +11,7 @@ import type {
   ReferenceChunk,
   ReferenceFile,
   RunState,
+  SceneOverride,
   StageState,
   TierId,
   VersionRecord
@@ -24,6 +25,7 @@ export interface PipelineStagePlan {
   label: { zh: string; en: string };
   requiresMemory?: boolean;
   requiresReferences?: boolean;
+  requiresContext?: boolean;
 }
 
 export interface PipelinePlan {
@@ -45,7 +47,20 @@ export interface PrefixSplit {
 export interface ValidationResult {
   valid: boolean;
   issues: string[];
+  formatIssues: string[];
+  coverageIssues: string[];
+  missingElements: string[];
 }
+
+export interface SceneDetection {
+  scene: Exclude<SceneOverride, 'auto'>;
+  confidence: 'high' | 'low';
+}
+
+const SOFTWARE_HINTS =
+  /(?:api|sdk|http|json|sql|css|html|代码|函数|接口|数据库|前端|后端|组件|部署|脚本|插件|算法|程序|开发|软件|工程|框架|服务端|客户端|网页|网站|应用|仓库|调试)/giu;
+const GAME_HINTS =
+  /(?:游戏|关卡|玩家|角色|副本|电竞|剧情|怪物|装备|技能|竞技|通关|gameplay|quest|npc|角色扮演|卡牌|射击|回合制)/giu;
 
 const STOP_WORDS = new Set([
   'the',
@@ -243,6 +258,16 @@ export function detectLanguage(text: string): LanguageDetection {
   };
 }
 
+export function detectSceneHeuristic(text: string): SceneDetection {
+  const software = (text.match(SOFTWARE_HINTS) ?? []).length;
+  const game = (text.match(GAME_HINTS) ?? []).length;
+  const top = Math.max(software, game);
+  if (top >= 2 && Math.abs(software - game) >= 2) {
+    return { scene: software > game ? 'software' : 'game', confidence: 'high' };
+  }
+  return { scene: 'generic', confidence: 'low' };
+}
+
 export function splitLeadingCommand(input: string, preserve: boolean): PrefixSplit {
   if (!preserve) return { prefix: '', body: input };
   const match = /^(\s*\/[^\s/]+)(\s+|$)/u.exec(input);
@@ -279,7 +304,7 @@ function stage(
   kind: PipelineStageKind,
   zh: string,
   en: string,
-  options: Pick<PipelineStagePlan, 'requiresMemory' | 'requiresReferences'> = {}
+  options: Pick<PipelineStagePlan, 'requiresMemory' | 'requiresReferences' | 'requiresContext'> = {}
 ): PipelineStagePlan {
   return { id, kind, label: { zh, en }, ...options };
 }
@@ -296,26 +321,20 @@ export function buildPipelinePlan(
       : []),
     ...(tier === 'standard'
       ? [
-          stage('memory-windows', 'json', '按时间窗筛选记忆', 'Filter memory windows', { requiresMemory: true }),
-          stage(
-            'reference-relevance',
-            'json',
-            '筛选参考资料',
-            'Filter reference materials',
-            { requiresReferences: true }
-          )
+          stage('context-selection', 'json', '筛选记忆与参考资料', 'Select memory and references', {
+            requiresContext: true
+          })
         ]
       : []),
     ...(tier === 'advanced' || tier === 'publish'
       ? [
           stage('scene-intent', 'json', '分析任务与场景', 'Analyze task and scene'),
-          stage('memory-windows', 'json', '按时间窗筛选记忆', 'Filter memory windows', { requiresMemory: true }),
           stage(
-            'reference-relevance',
+            'context-selection',
             'json',
-            '筛选参考资料',
-            'Filter reference materials',
-            { requiresReferences: true }
+            '筛选记忆与参考资料',
+            'Select memory and references',
+            { requiresContext: true }
           )
         ]
       : []),
@@ -331,6 +350,7 @@ export function buildPipelinePlan(
   const available = allStages.filter((item) => {
     if (item.requiresMemory && !hasMemory) return false;
     if (item.requiresReferences && !hasReferences) return false;
+    if (item.requiresContext && !hasMemory && !hasReferences) return false;
     return true;
   });
   const reservedFinal = available.filter((item) => item.id === 'final');
@@ -358,9 +378,62 @@ export function trimMemory(memory: MemoryEntry[], max = MAX_MEMORY_ENTRIES): Mem
   return [...memory].sort((left, right) => left.createdAt - right.createdAt).slice(-max);
 }
 
-export function validateFinalOutput(tier: TierId, output: string): ValidationResult {
-  const issues: string[] = [];
-  if (!output.trim()) issues.push('The model returned an empty result.');
+const MAX_REQUIRED_ELEMENTS = 32;
+const MAX_ELEMENT_LENGTH = 80;
+const TECHNICAL_TOKEN = /[A-Za-z0-9][A-Za-z0-9_\-./]+/g;
+const QUOTED_LITERAL = /"([^"\n]{2,80})"|\u201c([^\u201d\n]{2,80})\u201d|\u300c([^\u300d\n]{2,80})\u300d/g;
+const NUMBER_WITH_UNIT =
+  /\d+(?:\.\d+)?\s*(?:%|ms|px|em|rem|fps|kb|mb|gb|tokens?|s|字|秒|毫秒|分钟|小时|天|个|条|次|章|集|种|款|位|岁|年|月|日|元|号)/giu;
+
+function compact(value: string): string {
+  return value.replace(/\s+/g, '').toLowerCase();
+}
+
+function isTechnicalToken(token: string): boolean {
+  if (token.length > MAX_ELEMENT_LENGTH) return false;
+  if (/[._-]$/.test(token)) return false;
+  if (!/[A-Za-z]/.test(token)) return false;
+  return /[A-Z0-9_/]/.test(token.slice(1));
+}
+
+export function extractRequiredElements(input: string): string[] {
+  const elements = new Set<string>();
+  const slash = /^\s*(\/[^\s/]+)/u.exec(input);
+  if (slash) elements.add(slash[1]);
+  for (const match of input.matchAll(QUOTED_LITERAL)) {
+    const literal = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (literal) elements.add(literal);
+  }
+  for (const match of input.matchAll(TECHNICAL_TOKEN)) {
+    if (isTechnicalToken(match[0])) elements.add(match[0]);
+  }
+  for (const match of input.matchAll(NUMBER_WITH_UNIT)) {
+    elements.add(match[0].replace(/\s+/g, ''));
+  }
+  return [...elements].slice(0, MAX_REQUIRED_ELEMENTS);
+}
+
+export function findMissingElements(input: string, output: string): string[] {
+  const compactOutput = compact(output);
+  return extractRequiredElements(input).filter(
+    (element) => !compactOutput.includes(compact(element))
+  );
+}
+
+export function validateFinalOutput(tier: TierId, output: string, input = ''): ValidationResult {
+  const formatIssues: string[] = [];
+  const coverageIssues: string[] = [];
+  const missingElements: string[] = [];
+  if (!output.trim()) formatIssues.push('The model returned an empty result.');
+  if (input.trim()) {
+    const missing = findMissingElements(input, output);
+    if (missing.length) {
+      missingElements.push(...missing);
+      coverageIssues.push(
+        `The output dropped required element(s) from the input: ${missing.slice(0, 8).join(', ')}.`
+      );
+    }
+  }
   if (tier === 'publish') {
     const chapterMatches = output.match(
       /^(?:\s*)(?:[一二三四五六七八九][、.)]|[1-9][.)])\s*.+$/gmu
@@ -368,12 +441,13 @@ export function validateFinalOutput(tier: TierId, output: string): ValidationRes
     const chapterCount = new Set(
       (chapterMatches ?? []).map((line) => line.replace(/^\s*/, '').split(/[、.)]/, 1)[0])
     ).size;
-    if (chapterCount < 9) issues.push('Publish output is missing one or more of the nine chapters.');
+    if (chapterCount < 9) formatIssues.push('Publish output is missing one or more of the nine chapters.');
     if (!/(方案自评|自评判定|self-review|solution review)/iu.test(output)) {
-      issues.push('Publish output is missing the solution self-review block.');
+      formatIssues.push('Publish output is missing the solution self-review block.');
     }
   }
-  return { valid: issues.length === 0, issues };
+  const issues = [...formatIssues, ...coverageIssues];
+  return { valid: issues.length === 0, issues, formatIssues, coverageIssues, missingElements };
 }
 
 export function createRunState(
