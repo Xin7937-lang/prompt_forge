@@ -327,6 +327,7 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
         let accepted = candidate;
         run.output = candidate;
         const validation = validateFinalOutput(tier, candidate, currentBody);
+        let missingElements = validation.missingElements;
         if (!validation.valid) {
           const repairStage: PipelineStagePlan = {
             id: 'format-repair',
@@ -351,17 +352,19 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
             ? `${prefixSplit.prefix} ${repaired.trim()}`
             : repaired.trim();
           const repairedValidation = validateFinalOutput(tier, repairedCandidate, currentBody);
-          if (!repairedValidation.valid) {
+          if (repairedValidation.formatIssues.length) {
             throw new ApiError(
               'protocol',
-              `The model output did not satisfy the ${tier} contract: ${repairedValidation.issues.join(' ')}`,
+              `The model output did not satisfy the ${tier} contract: ${repairedValidation.formatIssues.join(' ')}`,
               { retryable: false }
             );
           }
+          missingElements = repairedValidation.missingElements;
           accepted = repairedCandidate;
           run.output = accepted;
           markStage(run, repairStage.id, 'done');
         }
+        if (missingElements.length) run.warning = missingElements.slice(0, 8).join(', ');
         if (tier === 'publish') {
           const reviewStage: PipelineStagePlan = {
             id: 'self-review',
@@ -411,12 +414,15 @@ export async function executeOptimization(request: RunRequest): Promise<RunResul
               ? `${prefixSplit.prefix} ${revised.trim()}`
               : revised.trim();
             const revisedValidation = validateFinalOutput(tier, revisedCandidate, currentBody);
-            if (!revisedValidation.valid) {
+            if (revisedValidation.formatIssues.length) {
               throw new ApiError(
                 'protocol',
-                `The revised output did not satisfy the ${tier} contract: ${revisedValidation.issues.join(' ')}`,
+                `The revised output did not satisfy the ${tier} contract: ${revisedValidation.formatIssues.join(' ')}`,
                 { retryable: false }
               );
+            }
+            if (revisedValidation.coverageIssues.length) {
+              run.warning = revisedValidation.missingElements.slice(0, 8).join(', ');
             }
             accepted = revisedCandidate;
             run.output = accepted;

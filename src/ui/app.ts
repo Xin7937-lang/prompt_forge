@@ -607,6 +607,11 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     if (stage.id === 'format-repair') return zh ? '修复输出' : 'Repair output';
     if (stage.id === 'self-review') return zh ? '评审终稿' : 'Review final output';
     if (stage.id === 'revise') return zh ? '修订终稿' : 'Revise output';
+    if (stage.id === 'scene-intent') return zh ? '分析任务与场景' : 'Analyze task and scene';
+    if (stage.id === 'context-selection') return zh ? '筛选记忆与参考资料' : 'Select memory and references';
+    if (stage.id === 'topic-plan') return zh ? '规划规格主题' : 'Plan specification topics';
+    if (stage.id === 'task-analysis') return zh ? '整理任务约束' : 'Structure task constraints';
+    if (stage.id === 'memory-relevance') return zh ? '判定最近一轮记忆' : 'Check the latest memory round';
     return stage.label;
   }
 
@@ -629,7 +634,9 @@ export function createApp(root: HTMLElement, surface: Surface): void {
     } else if (run?.status === 'cancelled') {
       statusMessage.textContent = copy('statusCancelled');
     } else if (run?.status === 'succeeded') {
-      statusMessage.textContent = copy('statusDone');
+      statusMessage.textContent = run.warning
+        ? `${copy('statusDone')} · ${copy('coverageWarning')} ${run.warning}`
+        : copy('statusDone');
     } else if (running) {
       statusMessage.textContent = copy('statusRunning');
     } else {

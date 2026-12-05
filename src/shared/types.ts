@@ -102,6 +102,7 @@ export interface RunState {
   detectedScene?: Exclude<SceneOverride, 'auto'>;
   output?: string;
   error?: string;
+  warning?: string;
 }
 
 export interface PublicState {

@@ -47,6 +47,9 @@ export interface PrefixSplit {
 export interface ValidationResult {
   valid: boolean;
   issues: string[];
+  formatIssues: string[];
+  coverageIssues: string[];
+  missingElements: string[];
 }
 
 export interface SceneDetection {
@@ -418,12 +421,17 @@ export function findMissingElements(input: string, output: string): string[] {
 }
 
 export function validateFinalOutput(tier: TierId, output: string, input = ''): ValidationResult {
-  const issues: string[] = [];
-  if (!output.trim()) issues.push('The model returned an empty result.');
+  const formatIssues: string[] = [];
+  const coverageIssues: string[] = [];
+  const missingElements: string[] = [];
+  if (!output.trim()) formatIssues.push('The model returned an empty result.');
   if (input.trim()) {
     const missing = findMissingElements(input, output);
     if (missing.length) {
-      issues.push(`The output dropped required element(s) from the input: ${missing.slice(0, 8).join(', ')}.`);
+      missingElements.push(...missing);
+      coverageIssues.push(
+        `The output dropped required element(s) from the input: ${missing.slice(0, 8).join(', ')}.`
+      );
     }
   }
   if (tier === 'publish') {
@@ -433,12 +441,13 @@ export function validateFinalOutput(tier: TierId, output: string, input = ''): V
     const chapterCount = new Set(
       (chapterMatches ?? []).map((line) => line.replace(/^\s*/, '').split(/[、.)]/, 1)[0])
     ).size;
-    if (chapterCount < 9) issues.push('Publish output is missing one or more of the nine chapters.');
+    if (chapterCount < 9) formatIssues.push('Publish output is missing one or more of the nine chapters.');
     if (!/(方案自评|自评判定|self-review|solution review)/iu.test(output)) {
-      issues.push('Publish output is missing the solution self-review block.');
+      formatIssues.push('Publish output is missing the solution self-review block.');
     }
   }
-  return { valid: issues.length === 0, issues };
+  const issues = [...formatIssues, ...coverageIssues];
+  return { valid: issues.length === 0, issues, formatIssues, coverageIssues, missingElements };
 }
 
 export function createRunState(
