@@ -15,8 +15,7 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: 'state'; state: PublicState }
   | { type: 'run-state'; run: NonNullable<PublicState['session']['lastRun']> }
-  | { type: 'toast'; level: 'info' | 'success' | 'error'; message: string }
-  | { type: 'test-result'; ok: boolean; message: string };
+  | { type: 'toast'; level: 'info' | 'success' | 'error'; message: string };
 
 export interface MessageResponse {
   ok: boolean;
